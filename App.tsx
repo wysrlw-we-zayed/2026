@@ -5,13 +5,10 @@ import StudentSearch from './components/StudentSearch';
 import ResultDisplay from './components/ResultDisplay';
 import FileUpload from './components/FileUpload';
 import GeminiChat from './components/GeminiChat';
-import { Student } from './types';
+import { Student, SubjectGrade } from './types';
 import * as XLSX from 'xlsx';
 
-/**
- * رابط Google Sheets المنشور بصيغة CSV لمدرسة WE-Zayed
- */
-const DEFAULT_CLOUD_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vQ9_AL-QBMHK96tvzqEeCvMl3jgxx1kP5Wi8yT3BfgzUm47nk81hGs3cCfdp4kcfA/pub?output=csv"; 
+const DEFAULT_CLOUD_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vQ9_AL-QBMHK96tvzqEeCvMl3jgxx1kP5Wi8yT3BfgzUm47nk81hGs3cCfdp4kcfA/pub?output=xlsx"; 
 
 const App: React.FC = () => {
   const [allStudents, setAllStudents] = useState<Student[]>([]);
@@ -32,56 +29,103 @@ const App: React.FC = () => {
 
   const processData = useCallback((workbook: XLSX.WorkBook) => {
     let allParsed: Student[] = [];
-    const normalize = (str: any) => String(str || "").trim().replace(/[أإآ]/g, 'ا').replace(/ة/g, 'ه').replace(/[ىي]/g, 'ي').replace(/\s+/g, '').toLowerCase();
     
-    const findVal = (row: any, search: string[]) => {
-      const keys = Object.keys(row);
-      const target = search.map(normalize);
-      const found = keys.find(k => target.some(t => normalize(k).includes(t)));
-      return found ? row[found] : null;
+    // دالة تنظيف وتطبيع فائقة القوة
+    const normalize = (str: any) => {
+      if (str === null || str === undefined) return "";
+      return String(str)
+        .replace(/[\u064B-\u0652]/g, '') // إزالة التشكيل
+        .replace(/[أإآ]/g, 'ا')
+        .replace(/ة/g, 'ه')
+        .replace(/[ىي]/g, 'ي')
+        .replace(/[^a-zA-Z0-9\u0621-\u064A]/g, '') // إزالة أي رمز أو مسافة (حروف وأرقام فقط)
+        .toLowerCase();
     };
 
     workbook.SheetNames.forEach(sName => {
-      const data = XLSX.utils.sheet_to_json(workbook.Sheets[sName]) as any[];
-      // تحديد الصف بناءً على اسم الشيت أو محتواه
-      const isGrade2 = normalize(sName).includes('two') || normalize(sName).includes('ثاني');
-      const gradeLevel: '1' | '2' = isGrade2 ? '2' : '1';
+      const sNameNorm = normalize(sName);
+      let gradeLevel: '1' | '2' | null = null;
+      if (sNameNorm.includes("one") || sNameNorm.includes("اول")) gradeLevel = '1';
+      else if (sNameNorm.includes("two") || sNameNorm.includes("ثاني")) gradeLevel = '2';
 
-      const mapped = data.map((row, idx): Student | null => {
-        const nid = String(findVal(row, ["الرقم القومي", "ID", "National"]) || "").replace(/\D/g, '');
+      if (!gradeLevel) return;
+
+      const rawRows = XLSX.utils.sheet_to_json(workbook.Sheets[sName], { header: 1, defval: "" }) as any[][];
+      
+      // البحث عن صف العناوين بدقة
+      let headerRowIndex = -1;
+      const nameKeywords = ["الاسم", "name", "طالب", "تلميذ"];
+      const idKeywords = ["قومي", "national", "id", "هويه"];
+
+      for (let i = 0; i < Math.min(rawRows.length, 30); i++) {
+        const rowData = rawRows[i].map(c => normalize(c));
+        const hasName = nameKeywords.some(k => rowData.some(cell => cell.includes(normalize(k))));
+        const hasId = idKeywords.some(k => rowData.some(cell => cell.includes(normalize(k))));
+        if (hasName && hasId) {
+          headerRowIndex = i;
+          break;
+        }
+      }
+
+      if (headerRowIndex === -1) return;
+
+      const headers = rawRows[headerRowIndex].map(h => normalize(h));
+      const dataRows = rawRows.slice(headerRowIndex + 1);
+
+      const mapped = dataRows.map((row, idx): Student | null => {
+        const getValue = (keywords: string[]) => {
+          const normalizedK = keywords.map(normalize);
+          const colIndex = headers.findIndex(h => normalizedK.some(k => h.includes(k)));
+          return colIndex !== -1 ? row[colIndex] : null;
+        };
+
+        const nidRaw = getValue(["الرقم القومي", "القومي", "national", "id"]);
+        const nid = String(nidRaw || "").replace(/\D/g, '');
         if (nid.length < 10) return null;
-        
-        const subs = [
-          { n: "اللغة العربية", s: ["عربي", "Arabic"] },
-          { n: "التربية الدينية", s: ["دين", "Religion"] },
-          { n: "Advanced Math", s: ["Math", "رياضيات"] },
-          { n: "التربية الوطنية", s: ["وطنيه", "National"] },
-          { n: "Advanced Physics", s: ["Physics", "فيزياء"] },
-          { n: "الدراسات الفنية التخصصية النظرية", s: ["فنيه", "Technical"] },
-          { n: "Advanced English", s: ["انجليزي", "English"] }
+
+        const studentNameRaw = getValue(["الاسم", "name", "الطالب", "fullname"]);
+        // التأكد من أن القيمة ليست فارغة قبل تعيين الاسم الافتراضي
+        const studentName = (studentNameRaw && String(studentNameRaw).trim().length > 2) 
+          ? String(studentNameRaw).trim() 
+          : `طالب رقم ${idx + 1}`;
+
+        let subs = gradeLevel === '1' ? [
+          { n: "اللغة العربية", k: ["عربي", "arabic"] },
+          { n: "التربية الدينية", k: ["دين", "religion"] },
+          { n: "Advanced Math", k: ["math", "رياضيات"] },
+          { n: "التربية الوطنية", k: ["وطنيه", "national", "التربية الوطنية"] },
+          { n: "Advanced Physics", k: ["physics", "فيزياء"] },
+          { n: "الدراسات الفنية التخصصية النظرية", k: ["فنيه", "technical"] },
+          { n: "Advanced English", k: ["انجليزي", "english"] }
+        ] : [
+          { n: "اللغة العربية", k: ["عربي", "arabic"] },
+          { n: "التربية الدينية", k: ["دين", "religion"] },
+          { n: "الدراسات الاجتماعية", k: ["دراسات", "social"] },
+          { n: "Advanced Physics", k: ["physics", "فيزياء"] },
+          { n: "Advanced English", k: ["انجليزي", "english"] },
+          { n: "Advanced Math", k: ["math", "رياضيات"] },
+          { n: "الدراسات الفنية التخصصية النظرية", k: ["فنيه", "technical"] }
         ];
+
+        const grades: SubjectGrade[] = subs.map(s => {
+          const val = getValue(s.k);
+          const score = (val !== undefined && val !== null && val !== "") ? Number(val) : 0;
+          return { name: s.n, score: isNaN(score) ? 0 : score, maxScore: 50, status: score >= 25 ? 'Pass' : 'Fail' };
+        });
 
         return {
           id: `${gradeLevel}-${idx}-${Date.now()}`,
-          name: String(findVal(row, ["الاسم", "Name", "اسم الطالب"]) || "طالب"),
-          seatingNumber: String(findVal(row, ["جلوس", "Seating", "رقم الجلوس"]) || "0"),
+          name: studentName,
+          seatingNumber: String(getValue(["جلوس", "seating", "رقم الجلوس"]) || "0"),
           nationalId: nid,
-          class: String(findVal(row, ["فصل", "Class", "الفصل"]) || "-"),
-          gradeLevel: gradeLevel,
+          class: String(getValue(["فصل", "class", "الفصل"]) || "-"),
+          gradeLevel: gradeLevel as '1' | '2',
           specialization: "Programming",
-          grades: subs.map(s => {
-            const val = findVal(row, s.s);
-            const score = val !== null ? Number(val) : 0;
-            return { 
-              name: s.n, 
-              score: isNaN(score) ? 0 : score, 
-              maxScore: 50, 
-              status: score >= 25 ? 'Pass' : 'Fail' 
-            };
-          }),
+          grades,
           gpa: 0
         };
       }).filter((s): s is Student => s !== null);
+
       allParsed = [...allParsed, ...mapped];
     });
     return allParsed;
@@ -91,17 +135,11 @@ const App: React.FC = () => {
     if (!url || !url.startsWith('http')) return;
     setIsLoadingCloud(true);
     try {
-      const separator = url.includes('?') ? '&' : '?';
-      const finalUrl = `${url}${separator}nocache=${Date.now()}`;
-      
-      const res = await fetch(finalUrl);
-      if (!res.ok) throw new Error("فشل الاتصال");
-      
-      const text = await res.text();
-      // قراءة البيانات من CSV أو Excel
-      const wb = XLSX.read(text, { type: 'string' });
-      const students = processData(wb);
-      
+      const response = await fetch(url);
+      if (!response.ok) throw new Error("Cloud fetch failed");
+      const arrayBuffer = await response.arrayBuffer();
+      const workbook = XLSX.read(new Uint8Array(arrayBuffer), { type: 'array' });
+      const students = processData(workbook);
       if (students.length > 0) {
         setAllStudents(students);
         localStorage.setItem('we_zayed_students', JSON.stringify(students));
@@ -177,7 +215,7 @@ const App: React.FC = () => {
               {isLoadingCloud && (
                 <div className="mt-6 flex items-center justify-center gap-2 text-[#e60000] font-bold">
                   <div className="w-2 h-2 bg-[#e60000] rounded-full animate-bounce"></div>
-                  <span>جاري تحديث البيانات من السحابة...</span>
+                  <span>جاري تحديث البيانات...</span>
                 </div>
               )}
             </div>
@@ -185,16 +223,15 @@ const App: React.FC = () => {
             {isAdminMode ? (
               <div className="max-w-2xl mx-auto space-y-6">
                 <div className="bg-white p-8 rounded-3xl shadow-xl border border-purple-100">
-                  <h3 className="font-black mb-4 text-gray-800">إعدادات الربط السحابي</h3>
-                  <p className="text-xs text-gray-500 mb-4">يتم سحب البيانات حالياً من Google Sheets تلقائياً.</p>
+                  <h3 className="font-black mb-4 text-gray-800">إعدادات المصدر السحابي</h3>
                   <input 
                     type="text" 
                     value={cloudUrl} 
                     onChange={e => setCloudUrl(e.target.value)} 
-                    placeholder="رابط CSV المنشور..." 
-                    className="w-full p-4 bg-gray-50 rounded-2xl mb-4 border border-gray-200 focus:ring-2 focus:ring-purple-200 outline-none" 
+                    placeholder="رابط ملف XLSX..." 
+                    className="w-full p-4 bg-gray-50 rounded-2xl mb-4 border border-gray-200 outline-none" 
                   />
-                  <button onClick={() => fetchCloudData(cloudUrl)} className="w-full bg-[#4b0082] text-white py-4 rounded-2xl font-bold hover:shadow-lg transition-shadow">تحديث المصدر لجميع الطلاب</button>
+                  <button onClick={() => fetchCloudData(cloudUrl)} className="w-full bg-[#4b0082] text-white py-4 rounded-2xl font-bold">تحديث البيانات الآن</button>
                 </div>
                 <FileUpload onDataLoaded={handleDataLoaded} />
               </div>
